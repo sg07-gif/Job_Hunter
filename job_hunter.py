@@ -9,6 +9,7 @@ Schedule: once every 24 hours (daily at CONFIG["RUN_AT"])
 import sys
 import io
 import base64
+import random
 import json
 import os
 import re
@@ -126,6 +127,36 @@ def text_of(el) -> str:
 
 # ---------------------------------------------------------------- scrapers
 
+# ---- LinkedIn request pacing ------------------------------------------------
+# LinkedIn answers 429 ("too many requests") when one IP asks too fast.
+# All LinkedIn calls go through linkedin_get(): it spaces requests out, waits and
+# retries on 429, and gives up on LinkedIn for the rest of the run if it stays blocked
+# (the jobs are not lost - they are picked up by the next hourly run).
+_li_last_call = 0.0
+_li_blocked = False
+
+
+def linkedin_get(url: str):
+    global _li_last_call, _li_blocked
+    if _li_blocked:
+        return None
+    for wait in (0, 30, 60):  # first try, then two retries with growing pauses
+        if wait:
+            log.warning(f"LinkedIn rate-limited (429) - waiting {wait}s before retrying")
+            time.sleep(wait)
+        gap = CONFIG.get("LINKEDIN_DELAY", 3) + random.uniform(0, 2)
+        since = time.time() - _li_last_call
+        if since < gap:
+            time.sleep(gap - since)
+        _li_last_call = time.time()
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        if r.status_code != 429:
+            return r
+    _li_blocked = True
+    log.warning("LinkedIn still rate-limited - skipping LinkedIn for the rest of this run")
+    return None
+
+
 def scrape_linkedin(keyword: str, location: str = "Germany", seen: set = None,
                     max_pages: int = None) -> list:
     """LinkedIn public guest endpoint - no login/cookie needed. f_TPR=r86400 = last 24h.
@@ -136,7 +167,7 @@ def scrape_linkedin(keyword: str, location: str = "Germany", seen: set = None,
     handled by an earlier run - or until max_pages.
     """
     seen = seen or set()
-    max_pages = max_pages or CONFIG.get("LINKEDIN_MAX_PAGES", 10)
+    max_pages = max_pages or CONFIG.get("LINKEDIN_MAX_PAGES", 5)
     jobs, start = [], 0
     for _ in range(max_pages):
         url = (
@@ -145,9 +176,8 @@ def scrape_linkedin(keyword: str, location: str = "Germany", seen: set = None,
             f"&f_TPR=r86400&sortBy=DD&start={start}"
         )
         try:
-            r = requests.get(url, headers=HEADERS, timeout=15)
-            if r.status_code == 429:
-                log.warning("LinkedIn rate-limited (429) - stopping for this keyword")
+            r = linkedin_get(url)
+            if r is None:
                 break
             soup = BeautifulSoup(r.text, "html.parser")
             cards = soup.select("div.base-card")
@@ -169,7 +199,6 @@ def scrape_linkedin(keyword: str, location: str = "Germany", seen: set = None,
                         "LinkedIn",
                     ))
             start += len(cards)
-            time.sleep(1.5)
             if page_urls and all(u in seen for u in page_urls):
                 break  # reached jobs we already processed in an earlier run
         except Exception as e:
@@ -272,10 +301,28 @@ BA_BASE = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
 BA_HEADERS = {"User-Agent": UA, "X-API-Key": "jobboerse-jobsuche"}
 
 
+def _first(d: dict, *keys, default=""):
+    """Return the first non-empty value among several possible field names."""
+    for k in keys:
+        v = d.get(k)
+        if v:
+            return v
+    return default
+
+
+def _ba_location(item: dict) -> str:
+    loc = item.get("arbeitsort") or item.get("arbeitsorte") or item.get("standort") or {}
+    if isinstance(loc, list):
+        loc = loc[0] if loc else {}
+    if isinstance(loc, dict):
+        return _first(loc, "ort", "stadt", "region", default="Deutschland")
+    return str(loc) or "Deutschland"
+
+
 def scrape_arbeitsagentur(keyword: str, pages: int = 2) -> list:
     """Bundesagentur fuer Arbeit official job search API v6 (no key needed; v4 search is retired).
     veroeffentlichtseit=1 = published in the last day. No `wo` = all of Germany."""
-    jobs, total_items = [], 0
+    jobs, total_items, warned = [], 0, False
     try:
         for page in range(1, pages + 1):  # page is 1-based
             r = requests.get(
@@ -286,22 +333,28 @@ def scrape_arbeitsagentur(keyword: str, pages: int = 2) -> list:
             )
             r.raise_for_status()
             data = r.json()
-            items = data.get("stellenangebote") or []
+            # v6 calls the list "ergebnisliste"; older versions used "stellenangebote"
+            items = data.get("ergebnisliste") or data.get("stellenangebote") or []
             total_items += len(items)
-            if page == 1 and not items:
-                log.info(f"Arbeitsagentur [{keyword}]: API returned 0 results "
-                         f"(maxErgebnisse={data.get('maxErgebnisse')}, keys={list(data)[:6]})")
             for item in items:
-                refnr = item.get("refnr") or item.get("referenznummer") or ""
-                title = item.get("titel") or item.get("beruf") or ""
-                # v6 often has no `titel`, only the job category (`beruf`) - the search
-                # term already filtered for Java, so only apply the title filter to real titles
-                if not refnr or not title or (item.get("titel") and not is_java_job(title)):
+                refnr = _first(item, "refnr", "referenznummer", "refNr")
+                titel = _first(item, "titel", "stellenangebotsTitel", "stellentitel")
+                title = titel or _first(item, "beruf", "hauptberuf")
+                company = _first(item, "arbeitgeber", "arbeitgeberName", "firma", default="N/A")
+                if isinstance(company, dict):
+                    company = _first(company, "name", "anzeigename", default="N/A")
+                if not refnr or not title:
+                    if not warned:
+                        log.warning(f"Arbeitsagentur: unexpected job format, fields: {list(item)[:15]}")
+                        warned = True
+                    continue
+                # v6 sometimes has only the job category (`beruf`) instead of a title - the
+                # search term already filtered for Java, so only filter real titles
+                if titel and not is_java_job(titel):
                     continue
                 job = make_job(
-                    title,
-                    item.get("arbeitgeber", "N/A"),
-                    (item.get("arbeitsort") or {}).get("ort", "Deutschland"),
+                    title, company, _ba_location(item),
+                    _first(item, "externeUrl") or
                     f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}",
                     "Arbeitsagentur",
                 )
@@ -345,7 +398,10 @@ def fetch_jd_text(job: dict, page) -> str:
         if job["source"] == "LinkedIn":
             m = re.search(r"(\d{6,})$", job["url"])
             url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}" if m else job["url"]
-            soup = BeautifulSoup(requests.get(url, headers=HEADERS, timeout=15).text, "html.parser")
+            r = linkedin_get(url)
+            if r is None:
+                return ""
+            soup = BeautifulSoup(r.text, "html.parser")
             el = (soup.select_one("div.show-more-less-html__markup")
                   or soup.select_one("div.description__text"))
         else:
