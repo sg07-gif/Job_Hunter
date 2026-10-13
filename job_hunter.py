@@ -16,7 +16,7 @@ import re
 import time
 import smtplib
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -245,6 +245,62 @@ def scrape_stepstone(page, keyword: str) -> list:
     return jobs
 
 
+# ---- job age ------------------------------------------------------------------
+# "New" must mean recently POSTED, not just "not seen before" - otherwise a new
+# keyword or a site without a date filter (Xing) sends week-old jobs.
+_AGE_PATTERNS = [
+    (r"gerade|soeben|just now|vor wenigen|moments? ago", 0),
+    (r"vor (\d+) ?min|(\d+) ?min(ute)?s? ago", 0),
+    (r"vor einer stunde|an hour ago|1 hour ago", 1),
+    (r"vor (\d+) ?std|vor (\d+) stunden?|(\d+) hours? ago", "h"),
+    (r"\bheute\b|\btoday\b", 0),
+    (r"\bgestern\b|\byesterday\b|vor einem tag|a day ago|1 day ago", 24),
+    (r"vor (\d+) tag(en)?|(\d+) days? ago", "d"),
+    (r"vor einer woche|a week ago|1 week ago|letzte woche", 168),
+    (r"vor (\d+) wochen|(\d+) weeks? ago", "w"),
+    (r"vor (einem|\d+) monat|months? ago|vor über", 720),
+]
+
+
+def parse_age_hours(text: str):
+    """'vor 7 Tagen' -> 168, 'Gestern' -> 24, '3 hours ago' -> 3. None if no age found."""
+    t = (text or "").lower()
+    for pattern, value in _AGE_PATTERNS:
+        m = re.search(pattern, t)
+        if not m:
+            continue
+        if isinstance(value, int):
+            return value
+        n = int(next(g for g in m.groups() if g and g.isdigit()))
+        return n * {"h": 1, "d": 24, "w": 168}[value]
+    return None
+
+
+def date_posted_hours(soup) -> float:
+    """Hours since `datePosted` in the page's JSON-LD JobPosting data (StepStone, Xing, ...)."""
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or "")
+        except Exception:
+            continue
+        for item in (data if isinstance(data, list) else data.get("@graph", [data])):
+            posted = isinstance(item, dict) and item.get("datePosted")
+            if posted:
+                try:
+                    dt = datetime.fromisoformat(str(posted).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return (datetime.now(timezone.utc) - dt).total_seconds() / 3600
+                except ValueError:
+                    pass
+    return None
+
+
+def too_old(job: dict) -> bool:
+    age = job.get("age_hours")
+    return age is not None and age > CONFIG.get("MAX_AGE_HOURS", 24)
+
+
 XING_JOB_HREF = re.compile(r"/jobs/[a-z0-9-]+-\d+/?$")
 XING_NOISE = re.compile(
     r"^(dringend gesucht|letzte chance|neu|new|top[- ]?job|gerade veröffentlicht|"
@@ -261,8 +317,9 @@ def scrape_xing(page, keyword: str, location: str = "Deutschland") -> list:
     jobs = []
     url = (
         "https://www.xing.com/jobs/search"
-        f"?keywords={quote(keyword)}&location={quote(location)}&sort=date"
+        f"?keywords={quote(keyword)}&location={quote(location)}&sort=date&sincePeriod=LAST_24_HOURS"
     )
+    old = 0
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         accept_cookies(page)
@@ -288,12 +345,17 @@ def scrape_xing(page, keyword: str, location: str = "Deutschland") -> list:
             ]
             company = bits[0] if bits else "N/A"
             loc = bits[1] if len(bits) > 1 else location
-            jobs.append(make_job(title, company, loc[:60], href, "Xing"))
+            job = make_job(title, company, loc[:60], href, "Xing")
+            job["age_hours"] = parse_age_hours(card.get_text(" ", strip=True))
+            if too_old(job):
+                old += 1
+                continue
+            jobs.append(job)
             if len(jobs) >= MAX_PER_SEARCH:
                 break
     except Exception as e:
         log.error(f"Xing scrape failed: {e}")
-    log.info(f"Xing [{keyword}]: {len(jobs)} jobs")
+    log.info(f"Xing [{keyword}]: {len(jobs)} jobs" + (f" ({old} older ones skipped)" if old else ""))
     return jobs
 
 
@@ -409,6 +471,9 @@ def fetch_jd_text(job: dict, page) -> str:
             accept_cookies(page)
             page.wait_for_timeout(3000)
             soup = BeautifulSoup(page.content(), "html.parser")
+            age = date_posted_hours(soup)
+            if age is not None:
+                job["age_hours"] = age
             el = (soup.select_one("[data-at='job-ad-content']")          # StepStone
                   or soup.select_one("[class*='description']")           # Xing / generic
                   or soup.select_one("main"))
@@ -727,6 +792,10 @@ def run_job_hunt():
         matched, failed = [], 0
         for i, job in enumerate(new_jobs):
             jd_text = fetch_jd_text(job, page)
+            if too_old(job):
+                job["ai_ok"] = True  # mark as seen so it is never checked again
+                log.info(f"  [too old: {job['age_hours']:.0f}h] {job['title']} @ {job['company']} ({job['source']})")
+                continue
             job.update(ai_analyze_job(job, jd_text))
             if not job["ai_ok"]:
                 failed += 1

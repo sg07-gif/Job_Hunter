@@ -65,8 +65,10 @@ CONFIG = {
     "ARBEITSAGENTUR_KEYWORDS": ["Java Entwickler", "Java Developer", "Spring Boot", "Backend Entwickler Java",
                                 "Full Stack Entwickler", "Fullstack Developer"],
     "MAX_PER_SEARCH":        25,
-    "LINKEDIN_MAX_PAGES":    10,    # up to 100 newest results per keyword; stops early at already-seen jobs
+    "LINKEDIN_MAX_PAGES":    5,     # up to 50 newest results per keyword; stops early at already-seen jobs
+    "LINKEDIN_DELAY":        3,     # seconds between LinkedIn requests (+0-2s random) - raise if you see 429s
     "MAX_JOBS_PER_RUN":      60,    # caps AI calls per run
+    "MAX_AGE_HOURS":         24,    # only send jobs posted in the last 24 hours
 
     # Schedule (only used when you run `python job_hunter.py` on your PC;
     # on GitHub the schedule is in .github/workflows/job-hunter.yml)
