@@ -47,7 +47,10 @@ CONFIG = {
         "Java Full Stack Developer",
         "Java Entwickler",
         "Backend Entwickler Java",
-        "Java Developer Banking",
+        # Full stack
+        "Full Stack Developer",
+        "Full Stack Entwickler",
+        "Angular Developer",
     ],
 
     "LOCATION_DE": "Deutschland",   # Xing
@@ -59,7 +62,8 @@ CONFIG = {
     "ENABLE_XING":           True,
     "ENABLE_ARBEITSAGENTUR": True,
     # Arbeitsagentur is fast (official API), so it gets its own short list
-    "ARBEITSAGENTUR_KEYWORDS": ["Java Entwickler", "Java Developer", "Spring Boot", "Backend Entwickler Java"],
+    "ARBEITSAGENTUR_KEYWORDS": ["Java Entwickler", "Java Developer", "Spring Boot", "Backend Entwickler Java",
+                                "Full Stack Entwickler", "Fullstack Developer"],
     "MAX_PER_SEARCH":        25,
     "LINKEDIN_MAX_PAGES":    10,    # up to 100 newest results per keyword; stops early at already-seen jobs
     "MAX_JOBS_PER_RUN":      60,    # caps AI calls per run

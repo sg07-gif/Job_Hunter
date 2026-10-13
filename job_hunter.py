@@ -8,6 +8,7 @@ Schedule: once every 24 hours (daily at CONFIG["RUN_AT"])
 
 import sys
 import io
+import base64
 import json
 import os
 import re
@@ -61,7 +62,8 @@ HEADERS = {
 
 JAVA_TITLE_KEYWORDS = [
     "java", "spring boot", "spring", "backend developer", "backend-entwickler",
-    "software engineer", "full stack", "fullstack", "entwickler",
+    "software engineer", "full stack", "fullstack", "full-stack", "entwickler",
+    "angular", "typescript", "software developer", "softwareentwickler",
 ]
 
 
@@ -271,44 +273,46 @@ BA_HEADERS = {"User-Agent": UA, "X-API-Key": "jobboerse-jobsuche"}
 
 
 def scrape_arbeitsagentur(keyword: str, pages: int = 2) -> list:
-    """Bundesagentur fuer Arbeit official job search API (no key needed).
-    veroeffentlichtseit=1 = published in the last day. Tries API v4, falls back to v6."""
-    jobs = []
-    for version in ("v4", "v6"):
-        try:
-            for page in range(1, pages + 1):  # page is 1-based
-                r = requests.get(
-                    f"{BA_BASE}/pc/{version}/jobs",
-                    params={
-                        "was": keyword, "wo": "Deutschland", "umkreis": 200, "angebotsart": 1,
-                        "veroeffentlichtseit": 1, "page": page, "size": 50,
-                    },
-                    headers=BA_HEADERS, timeout=20,
+    """Bundesagentur fuer Arbeit official job search API v6 (no key needed; v4 search is retired).
+    veroeffentlichtseit=1 = published in the last day. No `wo` = all of Germany."""
+    jobs, total_items = [], 0
+    try:
+        for page in range(1, pages + 1):  # page is 1-based
+            r = requests.get(
+                f"{BA_BASE}/pc/v6/jobs",
+                params={"was": keyword, "angebotsart": 1, "veroeffentlichtseit": 1,
+                        "page": page, "size": 50},
+                headers=BA_HEADERS, timeout=20,
+            )
+            r.raise_for_status()
+            data = r.json()
+            items = data.get("stellenangebote") or []
+            total_items += len(items)
+            if page == 1 and not items:
+                log.info(f"Arbeitsagentur [{keyword}]: API returned 0 results "
+                         f"(maxErgebnisse={data.get('maxErgebnisse')}, keys={list(data)[:6]})")
+            for item in items:
+                refnr = item.get("refnr") or item.get("referenznummer") or ""
+                title = item.get("titel") or item.get("beruf") or ""
+                # v6 often has no `titel`, only the job category (`beruf`) - the search
+                # term already filtered for Java, so only apply the title filter to real titles
+                if not refnr or not title or (item.get("titel") and not is_java_job(title)):
+                    continue
+                job = make_job(
+                    title,
+                    item.get("arbeitgeber", "N/A"),
+                    (item.get("arbeitsort") or {}).get("ort", "Deutschland"),
+                    f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}",
+                    "Arbeitsagentur",
                 )
-                r.raise_for_status()
-                items = r.json().get("stellenangebote", [])
-                for item in items:
-                    title = item.get("titel") or item.get("beruf") or ""
-                    refnr = item.get("refnr") or item.get("referenznummer") or ""
-                    if not (title and refnr and is_java_job(title)):
-                        continue
-                    job = make_job(
-                        title,
-                        item.get("arbeitgeber", "N/A"),
-                        (item.get("arbeitsort") or {}).get("ort", "Deutschland"),
-                        f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}",
-                        "Arbeitsagentur",
-                    )
-                    job["refnr"] = refnr
-                    jobs.append(job)
-                if len(items) < 50:
-                    break  # last page
-                time.sleep(1)
-            break  # this API version worked - don't try the next
-        except Exception as e:
-            log.warning(f"Arbeitsagentur API {version} failed: {e}")
-            jobs = []
-    log.info(f"Arbeitsagentur [{keyword}]: {len(jobs)} jobs")
+                job["refnr"] = refnr
+                jobs.append(job)
+            if len(items) < 50:
+                break  # last page
+            time.sleep(1)
+    except Exception as e:
+        log.warning(f"Arbeitsagentur API failed: {e}")
+    log.info(f"Arbeitsagentur [{keyword}]: {len(jobs)} jobs ({total_items} results checked)")
     return jobs
 
 
@@ -426,29 +430,39 @@ AI_FAILED = {"score": 0, "reason": "AI scoring failed", "required": [], "you_hav
 
 
 def ai_analyze_job(job: dict, jd_text: str) -> dict:
-    jd_section = f"\nJOB DESCRIPTION:\n{jd_text}" if jd_text else ""
-    prompt = f"""You are a job matching assistant. Analyze this job against the candidate profile.
+    jd_section = (f"\nJOB DESCRIPTION (may be German):\n{jd_text}" if len(jd_text) > 200
+                  else "\nJOB DESCRIPTION: not available - judge from the title and company only.")
+    prompt = f"""You are a recruiter scoring how well a candidate fits a job in Germany.
 
 CANDIDATE PROFILE:
 {CONFIG['CANDIDATE_PROFILE']}
 
-JOB DETAILS:
+JOB:
 Title: {job['title']}
 Company: {job['company']}
 Location: {job['location']}{jd_section}
 
-Respond ONLY in this exact JSON format (no extra text, no markdown):
+SCORING SCALE (score = how worthwhile it is for this candidate to apply):
+- 85-100: core stack matches - Java/Spring Boot backend, or full stack with Java/Spring + Angular/TypeScript - and seniority fits
+- 70-84: Java role, most required skills match, a few gaps
+- 50-69: Java is part of the role but the focus is elsewhere (e.g. Kotlin, Go, a niche product), or several gaps;
+  also full stack roles with a different backend (Node.js, .NET) but an Angular/TypeScript frontend
+- 25-49: Java is only a minor part, or seniority/domain clearly does not fit
+- 0-24: different stack entirely (e.g. pure .NET, PHP, embedded C), or not a developer role
+Rules:
+- Never give a low score just because the description is missing or written in German.
+- Language: if the job requires fluent/C1 German and the profile does not show that level,
+  lower the score by at most 15 and mention "German C1 required" in "reason". If the profile lists no German level, do not penalise.
+- Missing "nice to have" tools (a specific cloud, CI tool, etc.) cost only a few points each.
+
+Respond ONLY with this JSON (no extra text, no markdown):
 {{
   "score": <integer 0-100>,
-  "reason": "<one sentence overall match summary>",
-  "required": ["<skill1>", "<skill2>", "<skill3>"],
-  "you_have": ["<skill1>", "<skill2>"],
-  "you_missing": ["<skill1>", "<skill2>"]
+  "reason": "<one sentence: main reason for the score>",
+  "required": ["<top 5 technical skills the job needs>"],
+  "you_have": ["<which of those the candidate has>"],
+  "you_missing": ["<which of those the candidate lacks>"]
 }}
-
-- required: top 5 technical skills the job needs
-- you_have: which of those the candidate already has
-- you_missing: which of those the candidate is missing or has less experience in
 """
     if not groq_enabled():
         return dict(NO_AI)
@@ -665,7 +679,8 @@ def run_job_hunt():
                     log.error("AI failing on every job - stopping early. Fix Groq, then run again.")
                     break
                 continue
-            log.info(f"  [{job['score']}%] {job['title']} @ {job['company']} ({job['source']})")
+            log.info(f"  [{job['score']}%] {job['title']} @ {job['company']} ({job['source']}) "
+                     f"| JD {len(jd_text)} chars | {job.get('reason', '')}")
             if job["score"] >= CONFIG["MIN_MATCH_SCORE"]:
                 job["_jd"] = jd_text
                 matched.append(job)
