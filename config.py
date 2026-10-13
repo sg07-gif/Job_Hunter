@@ -57,8 +57,11 @@ CONFIG = {
     "ENABLE_LINKEDIN":       True,
     "ENABLE_STEPSTONE":      True,
     "ENABLE_XING":           True,
-    "ENABLE_ARBEITSAGENTUR": False,
+    "ENABLE_ARBEITSAGENTUR": True,
+    # Arbeitsagentur is fast (official API), so it gets its own short list
+    "ARBEITSAGENTUR_KEYWORDS": ["Java Entwickler", "Java Developer", "Spring Boot", "Backend Entwickler Java"],
     "MAX_PER_SEARCH":        25,
+    "LINKEDIN_MAX_PAGES":    10,    # up to 100 newest results per keyword; stops early at already-seen jobs
     "MAX_JOBS_PER_RUN":      60,    # caps AI calls per run
 
     # Schedule (only used when you run `python job_hunter.py` on your PC;

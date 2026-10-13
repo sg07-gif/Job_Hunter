@@ -124,10 +124,19 @@ def text_of(el) -> str:
 
 # ---------------------------------------------------------------- scrapers
 
-def scrape_linkedin(keyword: str, location: str = "Germany", pages: int = 2) -> list:
-    """LinkedIn public guest endpoint - no login/cookie needed. f_TPR=r86400 = last 24h."""
-    jobs = []
-    for start in range(0, pages * 25, 25):
+def scrape_linkedin(keyword: str, location: str = "Germany", seen: set = None,
+                    max_pages: int = None) -> list:
+    """LinkedIn public guest endpoint - no login/cookie needed. f_TPR=r86400 = last 24h.
+
+    Results are newest first. The endpoint returns ~10 jobs per page, so we step
+    `start` by however many cards came back (stepping by 25 skipped jobs 11-25).
+    We keep paging until a whole page is already in `seen` - everything older was
+    handled by an earlier run - or until max_pages.
+    """
+    seen = seen or set()
+    max_pages = max_pages or CONFIG.get("LINKEDIN_MAX_PAGES", 10)
+    jobs, start = [], 0
+    for _ in range(max_pages):
         url = (
             "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
             f"?keywords={quote(keyword)}&location={quote(location)}"
@@ -142,10 +151,14 @@ def scrape_linkedin(keyword: str, location: str = "Germany", pages: int = 2) -> 
             cards = soup.select("div.base-card")
             if not cards:
                 break
+            page_urls = []
             for card in cards:
                 title = text_of(card.select_one("h3.base-search-card__title"))
                 link = card.select_one("a.base-card__full-link")
-                if title and link and is_java_job(title):
+                if not link:
+                    continue
+                page_urls.append(clean_url(link["href"]))
+                if title and is_java_job(title):
                     jobs.append(make_job(
                         title,
                         text_of(card.select_one("h4.base-search-card__subtitle")),
@@ -153,11 +166,14 @@ def scrape_linkedin(keyword: str, location: str = "Germany", pages: int = 2) -> 
                         link["href"],
                         "LinkedIn",
                     ))
+            start += len(cards)
             time.sleep(1.5)
+            if page_urls and all(u in seen for u in page_urls):
+                break  # reached jobs we already processed in an earlier run
         except Exception as e:
             log.error(f"LinkedIn scrape failed: {e}")
             break
-    log.info(f"LinkedIn [{keyword}]: {len(jobs)} jobs")
+    log.info(f"LinkedIn [{keyword}]: {len(jobs)} jobs (checked {start} results)")
     return jobs
 
 
@@ -250,33 +266,67 @@ def scrape_xing(page, keyword: str, location: str = "Deutschland") -> list:
     return jobs
 
 
-def scrape_arbeitsagentur(keyword: str) -> list:
+BA_BASE = "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service"
+BA_HEADERS = {"User-Agent": UA, "X-API-Key": "jobboerse-jobsuche"}
+
+
+def scrape_arbeitsagentur(keyword: str, pages: int = 2) -> list:
+    """Bundesagentur fuer Arbeit official job search API (no key needed).
+    veroeffentlichtseit=1 = published in the last day. Tries API v4, falls back to v6."""
     jobs = []
-    try:
-        r = requests.get(
-            "https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v4/jobs",
-            params={
-                "was": keyword, "wo": "Deutschland", "umkreis": 200, "angebotsart": 1,
-                "veroeffentlichtseit": 1, "sortierungskriterium": "AKTUALITAET",
-                "page": 1, "size": 25,
-            },
-            headers={**HEADERS, "X-API-Key": "jobboerse-jobsuche"},
-            timeout=15,
-        )
-        for item in r.json().get("stellenangebote", []):
-            title = item.get("titel", "")
-            if title and is_java_job(title):
-                jobs.append(make_job(
-                    title,
-                    item.get("arbeitgeber", "N/A"),
-                    item.get("arbeitsort", {}).get("ort", "Deutschland"),
-                    f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{item.get('refnr', '')}",
-                    "Arbeitsagentur",
-                ))
-    except Exception as e:
-        log.error(f"Arbeitsagentur failed: {e}")
+    for version in ("v4", "v6"):
+        try:
+            for page in range(1, pages + 1):  # page is 1-based
+                r = requests.get(
+                    f"{BA_BASE}/pc/{version}/jobs",
+                    params={
+                        "was": keyword, "wo": "Deutschland", "umkreis": 200, "angebotsart": 1,
+                        "veroeffentlichtseit": 1, "page": page, "size": 50,
+                    },
+                    headers=BA_HEADERS, timeout=20,
+                )
+                r.raise_for_status()
+                items = r.json().get("stellenangebote", [])
+                for item in items:
+                    title = item.get("titel") or item.get("beruf") or ""
+                    refnr = item.get("refnr") or item.get("referenznummer") or ""
+                    if not (title and refnr and is_java_job(title)):
+                        continue
+                    job = make_job(
+                        title,
+                        item.get("arbeitgeber", "N/A"),
+                        (item.get("arbeitsort") or {}).get("ort", "Deutschland"),
+                        f"https://www.arbeitsagentur.de/jobsuche/jobdetail/{refnr}",
+                        "Arbeitsagentur",
+                    )
+                    job["refnr"] = refnr
+                    jobs.append(job)
+                if len(items) < 50:
+                    break  # last page
+                time.sleep(1)
+            break  # this API version worked - don't try the next
+        except Exception as e:
+            log.warning(f"Arbeitsagentur API {version} failed: {e}")
+            jobs = []
     log.info(f"Arbeitsagentur [{keyword}]: {len(jobs)} jobs")
     return jobs
+
+
+def fetch_ba_description(refnr: str) -> str:
+    """Job description from the Arbeitsagentur details API (refnr is Base64-encoded)."""
+    code = base64.b64encode(refnr.encode()).decode()
+    for version in ("v4", "v3"):
+        try:
+            r = requests.get(f"{BA_BASE}/pc/{version}/jobdetails/{code}",
+                             headers=BA_HEADERS, timeout=20)
+            if r.ok:
+                d = r.json()
+                text = d.get("stellenangebotsBeschreibung") or d.get("stellenbeschreibung") or ""
+                if text:
+                    return BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+        except Exception:
+            pass
+    return ""
 
 
 # ---------------------------------------------------------------- job descriptions
@@ -284,6 +334,10 @@ def scrape_arbeitsagentur(keyword: str) -> list:
 def fetch_jd_text(job: dict, page) -> str:
     """LinkedIn via plain HTTP; StepStone/Xing need the browser."""
     try:
+        if job["source"] == "Arbeitsagentur" and job.get("refnr"):
+            text = fetch_ba_description(job["refnr"])
+            if text:
+                return text[:2500]
         if job["source"] == "LinkedIn":
             m = re.search(r"(\d{6,})$", job["url"])
             url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m.group(1)}" if m else job["url"]
@@ -579,14 +633,14 @@ def run_job_hunt():
 
         for kw in keywords:
             if ENABLE_LINKEDIN:
-                all_jobs += scrape_linkedin(kw, CONFIG["LOCATION_EN"])
+                all_jobs += scrape_linkedin(kw, CONFIG["LOCATION_EN"], seen=seen)
             if ENABLE_STEPSTONE:
                 all_jobs += scrape_stepstone(page, kw)
             if ENABLE_XING:
                 all_jobs += scrape_xing(page, kw, CONFIG["LOCATION_DE"])
         if ENABLE_ARBEITSAGENTUR:
-            all_jobs += scrape_arbeitsagentur("Java Entwickler")
-            all_jobs += scrape_arbeitsagentur("Java Developer")
+            for kw in CONFIG.get("ARBEITSAGENTUR_KEYWORDS", ["Java Entwickler", "Java Developer"]):
+                all_jobs += scrape_arbeitsagentur(kw)
 
         # Deduplicate by URL and by title+company (same job posted on several boards)
         unique, keys = [], set()
