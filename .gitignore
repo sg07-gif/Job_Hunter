@@ -1,0 +1,9 @@
+# secrets - never commit
+.env
+profile.txt
+
+# local files
+job_hunter.log
+test_scrapers.py
+__pycache__/
+*.pyc

@@ -1,0 +1,54 @@
+name: Job Hunter
+
+on:
+  schedule:
+    - cron: "7 5-19 * * *"    # hourly 07:07-21:07 German summer time (06:07-20:07 winter); fits 2,000 free min/month
+  workflow_dispatch:          # adds a "Run workflow" button for manual runs
+
+permissions:
+  contents: write             # needed to save seen_jobs.json back to the repo
+
+concurrency:
+  group: job-hunter           # never run two at once (avoids duplicate messages)
+  cancel-in-progress: false
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Run job hunt
+        env:
+          CANDIDATE_PROFILE:  ${{ secrets.CANDIDATE_PROFILE }}
+          GROQ_API_KEY:       ${{ secrets.GROQ_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+          GMAIL_ADDRESS:      ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          NOTIFY_EMAIL:       ${{ secrets.NOTIFY_EMAIL }}
+          NOTION_KEY:         ${{ secrets.NOTION_KEY }}
+          NOTION_DB_ID:       ${{ secrets.NOTION_DB_ID }}
+        run: python job_hunter.py --once
+
+      - name: Save seen jobs
+        if: always()          # save progress even if the run failed halfway
+        run: |
+          [ -f seen_jobs.json ] || exit 0
+          git config user.name  "job-hunter-bot"
+          git config user.email "job-hunter-bot@users.noreply.github.com"
+          git add seen_jobs.json
+          git diff --cached --quiet || git commit -m "Update seen jobs [skip ci]"
+          git pull --rebase --autostash && git push

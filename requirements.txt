@@ -1,0 +1,7 @@
+requests
+beautifulsoup4
+lxml
+schedule
+playwright
+python-dotenv
+notion-client
